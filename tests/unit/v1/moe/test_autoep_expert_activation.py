@@ -189,23 +189,19 @@ class TestApplyExpertActivation:
 
 class TestGroupedExpertsActivation:
 
-    def test_empty_expert_grad_rows_are_cleared_without_copying_a_full_grad(self):
-        # grouped GEMM can leave a zero-token expert's weight gradient undefined. The guard must
-        # clear those rows in the grad it was given, and must return that same buffer when every
-        # expert received tokens instead of allocating a masked copy.
-        weight = torch.arange(24, dtype=torch.float32).reshape(4, 2, 3).requires_grad_(True)
-        guarded = _zero_empty_expert_grad(weight, torch.tensor([2, 0, 1, 3]))
-        upstream = torch.ones_like(guarded)
-        (grad, ) = torch.autograd.grad(guarded, weight, upstream)
-        assert grad.data_ptr() == upstream.data_ptr()
-        assert grad[1].eq(0).all()
-        assert grad[0].eq(1).all() and grad[2].eq(1).all() and grad[3].eq(1).all()
-
-        live = torch.arange(24, dtype=torch.float32).reshape(4, 2, 3).requires_grad_(True)
-        live_out = _zero_empty_expert_grad(live, torch.tensor([1, 1, 1, 1]))
-        live_upstream = torch.randn_like(live_out)
-        (live_grad, ) = torch.autograd.grad(live_out, live, live_upstream)
-        assert live_grad.data_ptr() == live_upstream.data_ptr()
+    @pytest.mark.parametrize("compiled", [False, True])
+    def test_empty_expert_grad_rows_are_cleared_without_touching_shared_grads(self, compiled):
+        # grouped GEMM can leave a zero-token expert's weight gradient undefined, so the guard clears
+        # those rows. The add hands one grad buffer to both of its inputs: the direct path's gradient
+        # must survive, and the guard must trace under fullgraph compile (no host sync).
+        guard = _zero_empty_expert_grad
+        if compiled:
+            guard = torch.compile(guard, fullgraph=True, backend="aot_eager")
+        weight = torch.ones(4, 2, 3, requires_grad=True)
+        guarded = guard(weight, torch.tensor([2, 0, 1, 0]))
+        (grad, ) = torch.autograd.grad(guarded + weight, weight, torch.ones_like(weight))
+        expected = torch.tensor([2.0, 1.0, 2.0, 1.0]).view(-1, 1, 1).expand_as(weight)
+        assert torch.equal(grad, expected)
 
     @pytest.mark.parametrize("activation", tuple(EXPERT_ACTIVATIONS))
     def test_for_loop_matches_dense_reference(self, activation):

@@ -300,16 +300,13 @@ class _ZeroEmptyExpertGrad(torch.autograd.Function):
         if grad is None:
             return None, None
         (num_tokens_per_expert, ) = ctx.saved_tensors
-        inactive = num_tokens_per_expert == 0
-        # Every expert is live on the common path. masked_fill would still copy each
-        # weight gradient; return the buffer the grouped GEMM already produced.
-        if not bool(inactive.any()):
+        inactive = (num_tokens_per_expert == 0).view(-1, 1, 1)
+        # Every expert is live on the common path. In eager mode a host check is cheaper than
+        # copying each weight gradient; a compiled graph cannot branch on it.
+        if not torch.compiler.is_compiling() and not bool(inactive.any()):
             return grad, None
-        # Zero only the empty-expert rows. A non-contiguous grad cannot be written in place.
-        if not grad.is_contiguous():
-            grad = grad.contiguous()
-        grad[inactive] = 0
-        return grad, None
+        # Out of place: autograd can pass this same grad to other branches.
+        return grad.masked_fill(inactive, 0), None
 
 
 def _zero_empty_expert_grad(weight: torch.Tensor, num_tokens_per_expert: torch.Tensor) -> torch.Tensor:
